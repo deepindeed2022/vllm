@@ -71,14 +71,16 @@ class _TPAttentionProjection(nn.Module):
         return self.proj(hidden_states)[0]
 
 
-def _make_config(rank: int, *, hc_sp: bool = False, moe_sp: bool = False) -> VllmConfig:
+def _make_config(
+    rank: int, *, hc_sp: bool = False, moe_sp: bool = False, ep: bool = False
+) -> VllmConfig:
     """Configure HC SP explicitly or MoE SP through TP=2, DP=2 and EP."""
     config = VllmConfig(
         parallel_config=ParallelConfig(
             tensor_parallel_size=2,
             data_parallel_size=2 if moe_sp else 1,
             data_parallel_rank=rank // 2,
-            enable_expert_parallel=moe_sp,
+            enable_expert_parallel=moe_sp or ep,
             enable_hc_sp=hc_sp,
             all2all_backend="allgather_reducescatter",
         ),
@@ -132,9 +134,9 @@ def _make_decoder(config: VllmConfig, rank: int) -> Qwen4ExpDecoderLayer:
     return layer
 
 
-def _check_decoder_ple(rank: int) -> None:
+def _check_decoder_ple(rank: int, *, ep: bool = False) -> None:
     """Compare HC SP with full tokens across a PLE prefill and cached decode."""
-    configs = [_make_config(rank, hc_sp=enabled) for enabled in (False, True)]
+    configs = [_make_config(rank, hc_sp=enabled, ep=ep) for enabled in (False, True)]
     layers = [_make_decoder(config, rank) for config in configs]
     states = []
     for layer in layers:
@@ -169,7 +171,10 @@ def _check_decoder_ple(rank: int) -> None:
         for config, layer in zip(configs, layers):
             assert layer.ple is not None
             inputs = (hidden, block, injection)
-            if config.parallel_config.enable_hc_sp:
+            # EP2 uses sharded HC for prefill and replicated HC for cached decode.
+            hc_sp = config.parallel_config.enable_hc_sp
+            replicate = ep and hc_sp and case.num_decodes > 0
+            if hc_sp and not replicate:
                 inputs = tuple(sp_shard(x) for x in inputs)
             with (
                 set_current_vllm_config(config),
@@ -183,8 +188,9 @@ def _check_decoder_ple(rank: int) -> None:
                     input_ids=ids,
                     query_start_loc=qsl,
                     ngram_context=context,
+                    **({"replicate_hc": True} if replicate else {}),
                 )
-                if config.parallel_config.enable_hc_sp:
+                if hc_sp and not replicate:
                     # ROCm all-gather requires contiguous inputs.
                     output = tuple(
                         sp_all_gather(x.contiguous())[:num_tokens] for x in output
@@ -261,6 +267,8 @@ def _run_sp(rank: int, port: int, moe_sp: bool) -> None:
                     _check_moe_sp(rank, config)
                 else:
                     _check_decoder_ple(rank)
+                    if current_platform.is_cuda():
+                        _check_decoder_ple(rank, ep=True)
     finally:
         reset_workspace_manager()
         cleanup_dist_env_and_memory()
